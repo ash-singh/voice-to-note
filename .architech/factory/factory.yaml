@@ -5,7 +5,8 @@ apiVersion: architech/factory/v2
 kind: Factory
 metadata:
   name: voice-to-note
-mode: local
+mode: cloud
+framework: { version: "0.3.0", digest: "sha256:6fa3728aa91c08ae9df2022b0cc5e7181fceacea957d837b961d8857ad59f34d" }
 # framework (optional): the Architech release the cloud factory runs. latest (what an absent key
 # reads as), an exact X.Y.Z, or the { version, digest } pin push writes when the file names none.
 # framework: latest
