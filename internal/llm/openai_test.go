@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -203,6 +204,11 @@ func TestUpstreamErrorRetryAfter(t *testing.T) {
 		{name: "429 with a garbage header", status: http.StatusTooManyRequests, retryAfter: "soon"},
 		{name: "429 with a negative number", status: http.StatusTooManyRequests, retryAfter: "-5"},
 		{name: "429 with a past date", status: http.StatusTooManyRequests, retryAfter: aMinuteAgo},
+		// Seconds too large for a time.Duration must saturate, never wrap to a
+		// tiny or negative wait that undercuts the queue's cap.
+		{name: "429 with seconds that wrap to a tiny duration", status: http.StatusTooManyRequests, retryAfter: "18446744074", wantMin: 5 * time.Minute, wantMax: math.MaxInt64},
+		{name: "429 with seconds that wrap to a negative duration", status: http.StatusTooManyRequests, retryAfter: "9223372037", wantMin: 5 * time.Minute, wantMax: math.MaxInt64},
+		{name: "429 with seconds beyond int64", status: http.StatusTooManyRequests, retryAfter: "99999999999999999999", wantMin: 5 * time.Minute, wantMax: math.MaxInt64},
 	}
 
 	for _, tt := range tests {

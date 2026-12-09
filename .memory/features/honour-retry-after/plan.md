@@ -69,8 +69,10 @@ memo ever stops wrapping with `%w`, or if the hint branch is placed before the S
   immediately, so a misbehaving provider cannot make a worker spin. Settled by: S1 test case.
 - HTTP-date parsing depends on the clock; the llm test sends a date ~2 minutes ahead and asserts
   the delay within a one-second-tolerant window (HTTP-date has 1s resolution), no sleeps.
-- Job file due times have 1s resolution (`due.Unix()`, queue.go:53); the queue test asserts the
-  due second within [before+delay, after+delay] truncated to seconds.
+- Job file due times have 1s resolution (`due.Unix()`, queue.go:53). A hinted due time is rounded
+  UP to the next whole second, so it is never earlier than failure + hint; the backoff path keeps
+  its floored second (review A2 on PR #6, operator ruling). The queue test asserts
+  before+hint <= due <= ceil(after+hint).
 
 ## Decisions
 | Decision | Choice | Rationale |

@@ -9,8 +9,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"math"
 	"mime/multipart"
 	"net/http"
 	"strconv"
@@ -45,6 +47,9 @@ func (e *StatusError) Error() string {
 // gave no usable hint.
 func (e *StatusError) RetryAfter() time.Duration { return e.Delay }
 
+// maxRetryAfterSeconds is the largest whole-second wait a time.Duration holds.
+const maxRetryAfterSeconds = math.MaxInt64 / int64(time.Second)
+
 // retryAfter parses a Retry-After header for the statuses that define it here
 // (429, 503): delta-seconds or an HTTP-date. Anything missing, malformed,
 // negative or already past is no hint, so the caller falls back to its own
@@ -57,9 +62,20 @@ func retryAfter(status int, header string, now time.Time) time.Duration {
 	if header == "" {
 		return 0
 	}
-	if secs, err := strconv.ParseInt(header, 10, 64); err == nil {
+	secs, err := strconv.ParseInt(header, 10, 64)
+	if errors.Is(err, strconv.ErrRange) {
+		// All digits but beyond int64: ParseInt saturates to MaxInt64 (a huge
+		// wait, saturated below) or MinInt64 (negative, no hint below).
+		err = nil
+	}
+	if err == nil {
 		if secs <= 0 {
 			return 0
+		}
+		// Saturate rather than multiply past int64 nanoseconds, which would wrap
+		// a ~585-year wait into a tiny or negative one; callers cap it anyway.
+		if secs > maxRetryAfterSeconds {
+			return time.Duration(math.MaxInt64)
 		}
 		return time.Duration(secs) * time.Second
 	}

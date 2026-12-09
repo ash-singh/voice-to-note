@@ -67,6 +67,11 @@ func retryAfterOf(cause error, attempt int) (time.Duration, string) {
 	return retryDelay(attempt), "backoff"
 }
 
+// ceilSecond rounds t up to the next whole second (t itself if already whole).
+func ceilSecond(t time.Time) time.Time {
+	return t.Add(time.Second - time.Nanosecond).Truncate(time.Second)
+}
+
 // idBytes is how much of the content hash names a job. 8 bytes is ample to keep
 // distinct recordings apart, and a short id stays readable in logs and URLs.
 const idBytes = 8
@@ -378,6 +383,11 @@ func (q *Queue) handleFailure(ctx context.Context, name string, attempt int, cau
 	// a wait hint never overrides one.
 	delay, source := retryAfterOf(cause, next)
 	retryAt := time.Now().Add(delay)
+	if source == "upstream" {
+		// Job names hold whole seconds and a job is due once that second
+		// passes, so round up: a provider's stated wait is honoured in full.
+		retryAt = ceilSecond(retryAt)
+	}
 	q.opts.Logger.WarnContext(ctx, "job failed, retrying later",
 		"attempt", next, "retry_at", retryAt.Format(time.RFC3339), "retry_source", source, "error", cause)
 	if err := os.Rename(q.path(dirActive, name), q.path(dirPending, jobName(retryAt, next, id, filepath.Ext(name)))); err != nil {
