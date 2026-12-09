@@ -9,11 +9,15 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"math"
 	"mime/multipart"
 	"net/http"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/ash-singh/voice-to-note/internal/memo"
 )
@@ -25,6 +29,63 @@ Use the transcript's language. Return an empty action_items array when the memo 
 
 // maxErrBody caps how much of an upstream error body we echo into our error.
 const maxErrBody = 512
+
+// StatusError is a non-2xx answer from the API. Delay is the provider's
+// Retry-After hint (429 and 503 only); zero means no usable hint.
+type StatusError struct {
+	Path       string
+	StatusCode int
+	Body       string
+	Delay      time.Duration
+}
+
+func (e *StatusError) Error() string {
+	return fmt.Sprintf("%s: unexpected status %d: %s", e.Path, e.StatusCode, e.Body)
+}
+
+// RetryAfter reports how long the provider asked callers to wait; zero when it
+// gave no usable hint.
+func (e *StatusError) RetryAfter() time.Duration { return e.Delay }
+
+// maxRetryAfterSeconds is the largest whole-second wait a time.Duration holds.
+const maxRetryAfterSeconds = math.MaxInt64 / int64(time.Second)
+
+// retryAfter parses a Retry-After header for the statuses that define it here
+// (429, 503): delta-seconds or an HTTP-date. Anything missing, malformed,
+// negative or already past is no hint, so the caller falls back to its own
+// backoff rather than retrying at once.
+func retryAfter(status int, header string, now time.Time) time.Duration {
+	if status != http.StatusTooManyRequests && status != http.StatusServiceUnavailable {
+		return 0
+	}
+	header = strings.TrimSpace(header)
+	if header == "" {
+		return 0
+	}
+	secs, err := strconv.ParseInt(header, 10, 64)
+	if errors.Is(err, strconv.ErrRange) {
+		// All digits but beyond int64: ParseInt saturates to MaxInt64 (a huge
+		// wait, saturated below) or MinInt64 (negative, no hint below).
+		err = nil
+	}
+	if err == nil {
+		if secs <= 0 {
+			return 0
+		}
+		// Saturate rather than multiply past int64 nanoseconds, which would wrap
+		// a ~585-year wait into a tiny or negative one; callers cap it anyway.
+		if secs > maxRetryAfterSeconds {
+			return time.Duration(math.MaxInt64)
+		}
+		return time.Duration(secs) * time.Second
+	}
+	if at, err := http.ParseTime(header); err == nil {
+		if d := at.Sub(now); d > 0 {
+			return d
+		}
+	}
+	return 0
+}
 
 // Client is an OpenAI-compatible API client.
 type Client struct {
@@ -157,7 +218,12 @@ func (c *Client) do(req *http.Request, out any) error {
 
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrBody))
-		return fmt.Errorf("%s: unexpected status %d: %s", req.URL.Path, resp.StatusCode, bytes.TrimSpace(snippet))
+		return &StatusError{
+			Path:       req.URL.Path,
+			StatusCode: resp.StatusCode,
+			Body:       string(bytes.TrimSpace(snippet)),
+			Delay:      retryAfter(resp.StatusCode, resp.Header.Get("Retry-After"), time.Now()),
+		}
 	}
 	return json.NewDecoder(resp.Body).Decode(out)
 }

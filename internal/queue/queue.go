@@ -43,6 +43,35 @@ func retryDelay(attempt int) time.Duration {
 	return 30 * time.Second << (attempt - 1)
 }
 
+// maxRetryAfter caps an upstream Retry-After hint, so a hostile or buggy header
+// cannot park a job for hours. Fixed, like maxAttempts.
+const maxRetryAfter = 5 * time.Minute
+
+// retryAfterer is an error carrying an upstream provider's wait hint (an LLM
+// adapter's 429/503 Retry-After). Declared here, where it is consumed, so the
+// queue does not depend on any adapter.
+type retryAfterer interface {
+	RetryAfter() time.Duration
+}
+
+// retryAfterOf picks the delay before the next attempt: the provider's own hint
+// when the failure carries a positive one, capped at maxRetryAfter, else the
+// exponential backoff. The second value names which one for the log.
+func retryAfterOf(cause error, attempt int) (time.Duration, string) {
+	var hinted retryAfterer
+	if errors.As(cause, &hinted) {
+		if d := hinted.RetryAfter(); d > 0 {
+			return min(d, maxRetryAfter), "upstream"
+		}
+	}
+	return retryDelay(attempt), "backoff"
+}
+
+// ceilSecond rounds t up to the next whole second (t itself if already whole).
+func ceilSecond(t time.Time) time.Time {
+	return t.Add(time.Second - time.Nanosecond).Truncate(time.Second)
+}
+
 // idBytes is how much of the content hash names a job. 8 bytes is ample to keep
 // distinct recordings apart, and a short id stays readable in logs and URLs.
 const idBytes = 8
@@ -350,9 +379,17 @@ func (q *Queue) handleFailure(ctx context.Context, name string, attempt int, cau
 		return errors.Join(cause, q.deadLetter(ctx, name, id, fmt.Sprintf("gave up after %d attempts: %v", next, cause)))
 	}
 
-	retryAt := time.Now().Add(retryDelay(next))
+	// Only reached once every dead-letter case above has declined the failure:
+	// a wait hint never overrides one.
+	delay, source := retryAfterOf(cause, next)
+	retryAt := time.Now().Add(delay)
+	if source == "upstream" {
+		// Job names hold whole seconds and a job is due once that second
+		// passes, so round up: a provider's stated wait is honoured in full.
+		retryAt = ceilSecond(retryAt)
+	}
 	q.opts.Logger.WarnContext(ctx, "job failed, retrying later",
-		"attempt", next, "retry_at", retryAt.Format(time.RFC3339), "error", cause)
+		"attempt", next, "retry_at", retryAt.Format(time.RFC3339), "retry_source", source, "error", cause)
 	if err := os.Rename(q.path(dirActive, name), q.path(dirPending, jobName(retryAt, next, id, filepath.Ext(name)))); err != nil {
 		return errors.Join(cause, fmt.Errorf("reschedule job %s: %w", id, err))
 	}

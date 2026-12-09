@@ -5,11 +5,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -839,5 +841,132 @@ func TestReplayingADeadLetteredJobClearsItsReason(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, "failed", id+".reason")); !os.IsNotExist(err) {
 		t.Errorf("stale reason file survived the replay (stat err = %v)", err)
+	}
+}
+
+// upstreamBusyError stands in for an adapter error carrying the provider's
+// Retry-After hint; the queue sees it only through its RetryAfter method.
+type upstreamBusyError struct{ delay time.Duration }
+
+func (e *upstreamBusyError) Error() string             { return "upstream busy" }
+func (e *upstreamBusyError) RetryAfter() time.Duration { return e.delay }
+
+// pendingDue fails a job once with cause and returns the due time it was
+// rescheduled to, along with the wall-clock window the failure happened in.
+func pendingDue(t *testing.T, cause error) (due, before, after time.Time) {
+	t.Helper()
+	dir := t.TempDir()
+	q, err := queue.New(queue.Options{Dir: dir, Processor: &fakeProcessor{err: cause}, Timeout: time.Minute, Logger: slog.New(slog.DiscardHandler)})
+	if err != nil {
+		t.Fatalf("queue.New: %v", err)
+	}
+	if _, err := q.Enqueue("memo.m4a", strings.NewReader("audio bytes")); err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+	before = time.Now()
+	if _, err := q.ProcessNext(context.Background()); err == nil {
+		t.Fatal("ProcessNext hid the processing failure")
+	}
+	after = time.Now()
+
+	entries, err := os.ReadDir(filepath.Join(dir, "pending"))
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("pending = %v (err %v), want exactly the rescheduled job", entries, err)
+	}
+	prefix, _, _ := strings.Cut(entries[0].Name(), "-")
+	sec, err := strconv.ParseInt(prefix, 10, 64)
+	if err != nil {
+		t.Fatalf("job name %q has no due time: %v", entries[0].Name(), err)
+	}
+	return time.Unix(sec, 0), before, after
+}
+
+// assertHonoursHint checks a hinted job is due no earlier than the failure plus
+// the hint (the provider's wait in full), and at most one second later.
+func assertHonoursHint(t *testing.T, due, before, after time.Time, hint time.Duration) {
+	t.Helper()
+	if due.Before(before.Add(hint)) {
+		t.Errorf("due = %s, want no earlier than %s: the full stated wait", due.Format(time.RFC3339Nano), before.Add(hint).Format(time.RFC3339Nano))
+	}
+	if latest := after.Add(hint).Truncate(time.Second).Add(time.Second); due.After(latest) {
+		t.Errorf("due = %s, want no later than %s", due.Format(time.RFC3339Nano), latest.Format(time.RFC3339Nano))
+	}
+}
+
+// A provider that says "come back in 90s" means it: retrying on the 30s backoff
+// just fails again and burns one of the three attempts.
+func TestProcessNextHonoursUpstreamRetryAfter(t *testing.T) {
+	const hint = 90 * time.Second
+	due, before, after := pendingDue(t, fmt.Errorf("transcribe: %w", &upstreamBusyError{delay: hint}))
+
+	assertHonoursHint(t, due, before, after, hint)
+}
+
+// A hostile or buggy header must not park a job for hours.
+func TestProcessNextCapsUpstreamRetryAfter(t *testing.T) {
+	due, before, after := pendingDue(t, fmt.Errorf("analyze: %w", &upstreamBusyError{delay: 2 * time.Hour}))
+
+	assertHonoursHint(t, due, before, after, 5*time.Minute)
+}
+
+// Without a usable hint the backoff stays exactly as it was.
+func TestProcessNextKeepsTheBackoffWithoutAHint(t *testing.T) {
+	due, before, after := pendingDue(t, fmt.Errorf("transcribe: %w", &upstreamBusyError{delay: 0}))
+
+	// The backoff path keeps its whole-second (floored) due time, unchanged.
+	if earliest, latest, want := before.Unix(), after.Unix(), int64(30); due.Unix() < earliest+want || due.Unix() > latest+want {
+		t.Errorf("due = %d, want within [%d, %d]: the first retry's 30s backoff", due.Unix(), earliest+want, latest+want)
+	}
+}
+
+// A delivery that may have partly succeeded is never retried, whatever the
+// destination says about waiting.
+func TestProcessNextDeadLettersASinkFailureEvenWithRetryAfter(t *testing.T) {
+	proc := &fakeProcessor{err: &memo.SinkError{Sink: "webhook", Err: &upstreamBusyError{delay: 90 * time.Second}}}
+	q := newTestQueue(t, proc)
+	id, err := q.Enqueue("memo.m4a", strings.NewReader("audio bytes"))
+	if err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+
+	if _, err := q.ProcessNext(context.Background()); err == nil {
+		t.Fatal("ProcessNext hid the delivery failure")
+	}
+
+	status, err := q.Lookup(id)
+	if err != nil {
+		t.Fatalf("Lookup after dead letter: %v", err)
+	}
+	if status.State != queue.StateFailed {
+		t.Errorf("state = %s, want %s: a possibly delivered note is left for a human", status.State, queue.StateFailed)
+	}
+}
+
+// A wait hint never buys a job a fourth attempt: on the last attempt it is dead
+// lettered like any other failure.
+func TestProcessNextGivesUpAfterMaxAttemptsEvenWithRetryAfter(t *testing.T) {
+	proc := &fakeProcessor{err: fmt.Errorf("transcribe: %w", &upstreamBusyError{delay: 90 * time.Second})}
+	dir := t.TempDir()
+	q, err := queue.New(queue.Options{Dir: dir, Processor: proc, Timeout: time.Minute, Logger: slog.New(slog.DiscardHandler)})
+	if err != nil {
+		t.Fatalf("queue.New: %v", err)
+	}
+	// A job that has already failed twice, due now.
+	const id = "abcdef1234567890"
+	seedJob(t, dir, "0000000001-2-"+id+".m4a", "audio bytes")
+
+	if _, err := q.ProcessNext(context.Background()); err == nil {
+		t.Fatal("ProcessNext hid the processing failure")
+	}
+
+	status, err := q.Lookup(id)
+	if err != nil {
+		t.Fatalf("Lookup after giving up: %v", err)
+	}
+	if status.State != queue.StateFailed {
+		t.Errorf("state = %s, want %s: the hint must not override the attempt limit", status.State, queue.StateFailed)
+	}
+	if !strings.Contains(status.Reason, "gave up") {
+		t.Errorf("reason = %q, want it to say the attempts ran out", status.Reason)
 	}
 }

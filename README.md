@@ -226,7 +226,10 @@ trusting a test that passed first time.
   page.
 * **Which failures may be retried** — `memo.SinkError` makes this decidable.
   Transcription and analysis failures never reached the sink, so they retry with
-  exponential backoff (30s, three attempts). A *delivery* failure may have stored
+  exponential backoff (30s, three attempts). When the LLM provider answers `429`
+  or `503` with `Retry-After` (seconds or an HTTP date), the retry waits that long
+  instead, capped at five minutes; it still counts as one of the three attempts.
+  A *delivery* failure may have stored
   the note before it failed, so it is dead lettered instead. So is a job
   interrupted by a restart with no recorded result. A visible `failed` is
   preferred over a possible duplicate — deliberate choice. `failed/` keeps the
@@ -237,7 +240,7 @@ trusting a test that passed first time.
   ceiling. A full queue answers `429` with `Retry-After`, not a generic `500`,
   because it is the one failure a client can act on.
 * **Deliberately left out** — no auth, no per-client rate limiting, no database,
-  no Docker Compose. Retries do not honour upstream `Retry-After` yet. The queue
+  no Docker Compose. The queue
   assumes a single instance owns its directory (`active/` recovery would race
   between two processes that share one).
 * **Verified locally** — against the real OpenAI, Notion and webhook endpoints,

@@ -54,7 +54,7 @@ make test | make cover | make fmt vet tidy | make loadtest
 - `PROCESS_TIMEOUT` (default 120s) bounds one job: transcribe + extract + submit.
 - `QUEUE_WORKERS` (default 2) should match the LLM provider's rate limit.
 - One process per `QUEUE_DIR` (queue recovery is not multi-instance safe).
-- Retries are fixed: 3 attempts, 30s exponential backoff; upstream `Retry-After` is not honoured.
+- Retries are fixed: 3 attempts, 30s exponential backoff, replaced by the LLM provider's `Retry-After` on 429/503 (capped at 5 minutes).
 
 ## CROSS-REFERENCES
 

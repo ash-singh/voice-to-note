@@ -65,7 +65,7 @@ None: this is a single repository. `docs/platform_architecture.md` sketches a se
 - **Notion page parent, not a database.** Avoids coupling to a database schema.
 - **Interfaces only where two real implementations exist** (a test fake plus production ones).
 - **Logging:** stdout JSON only, `gin.New()` (no Gin logger), request ID on every record; worker lines use `request_id: "job-<id>"`.
-- **Deliberately out of scope:** auth, per-client rate limiting, database, Docker, honouring upstream `Retry-After`.
+- **Deliberately out of scope:** auth, per-client rate limiting, database, Docker. (Upstream `Retry-After` on LLM 429/503 is honoured, capped at 5 minutes; sink failures still dead letter.)
 
 ## INTEGRATION POINTS
 

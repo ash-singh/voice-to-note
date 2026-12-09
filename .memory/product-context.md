@@ -31,7 +31,7 @@ What the project is for and how it is judged. Drafted from the operator's stated
 ## PRODUCT STRATEGY
 
 - Polish over breadth: make the existing flow more correct, better tested and better explained before adding features.
-- Known deferred items (each a deliberate choice, documented in the README): multi-sink fan-out, honouring upstream `Retry-After`, multi-instance queue, sweeping `done/`.
+- Known deferred items (each a deliberate choice, documented in the README): multi-sink fan-out, multi-instance queue, sweeping `done/`.
 - `docs/platform_architecture.md` sketches how the same component split would grow into a larger platform; it is a design note, not a commitment.
 - **OPEN:** whether anything remains to be done before submission, and whether the project continues afterwards.
 
