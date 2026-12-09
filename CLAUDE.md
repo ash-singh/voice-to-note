@@ -101,8 +101,8 @@ broke no test at all.
 
 This is a time-boxed coding challenge. It has a durable queue, retries with
 backoff, dead lettering and a backlog cap; it deliberately has no auth, no
-per-client rate limiting, no database and no Docker, and retries do not honour
-upstream `Retry-After`. README's "Design notes / scope" is the current list.
+per-client rate limiting, no database and no Docker. Retries honour the LLM
+provider's `Retry-After` on 429/503, capped at five minutes. README's "Design notes / scope" is the current list.
 Prefer keeping it that way over adding infrastructure.
 
 <!-- architech-onboard:factory-pointer -->

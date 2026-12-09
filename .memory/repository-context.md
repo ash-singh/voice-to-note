@@ -54,7 +54,7 @@ The full variable table lives in README.md "Configuration" and `.env.example`.
 
 ## Boundaries
 
-- **No auth, no per-client rate limiting, no database, no Docker.** Retries do not honour upstream `Retry-After`. Keep it that way unless the operator decides otherwise (README "Design notes / scope" is the current list).
+- **No auth, no per-client rate limiting, no database, no Docker.** Retries honour the LLM provider's `Retry-After` on 429/503, capped at 5 minutes. Keep it that way unless the operator decides otherwise (README "Design notes / scope" is the current list).
 - **Single instance.** `Queue.Run` calls `Recover`, which resolves everything in `active/`; two processes sharing one `QUEUE_DIR` would steal each other's in-flight jobs.
 - **One sink at a time.** Fan-out is a known, deliberately deferred design question (partial-failure semantics and the `sink_ref` response contract).
 - **Failures after `202` are job state, not HTTP errors.** An unusable recording or a failed delivery shows as `state: "failed"`; do not reintroduce 422/502 on `Create`.

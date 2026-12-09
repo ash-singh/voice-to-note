@@ -5,11 +5,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -839,5 +841,94 @@ func TestReplayingADeadLetteredJobClearsItsReason(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, "failed", id+".reason")); !os.IsNotExist(err) {
 		t.Errorf("stale reason file survived the replay (stat err = %v)", err)
+	}
+}
+
+// upstreamBusyError stands in for an adapter error carrying the provider's
+// Retry-After hint; the queue sees it only through its RetryAfter method.
+type upstreamBusyError struct{ delay time.Duration }
+
+func (e *upstreamBusyError) Error() string             { return "upstream busy" }
+func (e *upstreamBusyError) RetryAfter() time.Duration { return e.delay }
+
+// pendingDue fails a job once with cause and returns when it was rescheduled,
+// along with the window of whole seconds that due time may fall in.
+func pendingDue(t *testing.T, cause error) (due, earliest, latest int64) {
+	t.Helper()
+	dir := t.TempDir()
+	q, err := queue.New(queue.Options{Dir: dir, Processor: &fakeProcessor{err: cause}, Timeout: time.Minute, Logger: slog.New(slog.DiscardHandler)})
+	if err != nil {
+		t.Fatalf("queue.New: %v", err)
+	}
+	if _, err := q.Enqueue("memo.m4a", strings.NewReader("audio bytes")); err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+	before := time.Now()
+	if _, err := q.ProcessNext(context.Background()); err == nil {
+		t.Fatal("ProcessNext hid the processing failure")
+	}
+	after := time.Now()
+
+	entries, err := os.ReadDir(filepath.Join(dir, "pending"))
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("pending = %v (err %v), want exactly the rescheduled job", entries, err)
+	}
+	prefix, _, _ := strings.Cut(entries[0].Name(), "-")
+	due, err = strconv.ParseInt(prefix, 10, 64)
+	if err != nil {
+		t.Fatalf("job name %q has no due time: %v", entries[0].Name(), err)
+	}
+	return due, before.Unix(), after.Unix()
+}
+
+// A provider that says "come back in 90s" means it: retrying on the 30s backoff
+// just fails again and burns one of the three attempts.
+func TestProcessNextHonoursUpstreamRetryAfter(t *testing.T) {
+	const hint = 90 * time.Second
+	due, earliest, latest := pendingDue(t, fmt.Errorf("transcribe: %w", &upstreamBusyError{delay: hint}))
+
+	if want := int64(hint / time.Second); due < earliest+want || due > latest+want {
+		t.Errorf("due = %d, want within [%d, %d]: now + the provider's 90s", due, earliest+want, latest+want)
+	}
+}
+
+// A hostile or buggy header must not park a job for hours.
+func TestProcessNextCapsUpstreamRetryAfter(t *testing.T) {
+	due, earliest, latest := pendingDue(t, fmt.Errorf("analyze: %w", &upstreamBusyError{delay: 2 * time.Hour}))
+
+	if want := int64((5 * time.Minute) / time.Second); due < earliest+want || due > latest+want {
+		t.Errorf("due = %d, want within [%d, %d]: capped at 5 minutes", due, earliest+want, latest+want)
+	}
+}
+
+// Without a usable hint the backoff stays exactly as it was.
+func TestProcessNextKeepsTheBackoffWithoutAHint(t *testing.T) {
+	due, earliest, latest := pendingDue(t, fmt.Errorf("transcribe: %w", &upstreamBusyError{delay: 0}))
+
+	if want := int64(30); due < earliest+want || due > latest+want {
+		t.Errorf("due = %d, want within [%d, %d]: the first retry's 30s backoff", due, earliest+want, latest+want)
+	}
+}
+
+// A delivery that may have partly succeeded is never retried, whatever the
+// destination says about waiting.
+func TestProcessNextDeadLettersASinkFailureEvenWithRetryAfter(t *testing.T) {
+	proc := &fakeProcessor{err: &memo.SinkError{Sink: "webhook", Err: &upstreamBusyError{delay: 90 * time.Second}}}
+	q := newTestQueue(t, proc)
+	id, err := q.Enqueue("memo.m4a", strings.NewReader("audio bytes"))
+	if err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+
+	if _, err := q.ProcessNext(context.Background()); err == nil {
+		t.Fatal("ProcessNext hid the delivery failure")
+	}
+
+	status, err := q.Lookup(id)
+	if err != nil {
+		t.Fatalf("Lookup after dead letter: %v", err)
+	}
+	if status.State != queue.StateFailed {
+		t.Errorf("state = %s, want %s: a possibly delivered note is left for a human", status.State, queue.StateFailed)
 	}
 }

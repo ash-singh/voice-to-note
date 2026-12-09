@@ -2,11 +2,13 @@ package llm_test
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ash-singh/voice-to-note/internal/llm"
 )
@@ -153,6 +155,76 @@ func TestAnalyzeErrors(t *testing.T) {
 
 			if err == nil || !strings.Contains(err.Error(), tt.wantMsg) {
 				t.Fatalf("Analyze() error = %v, want containing %q", err, tt.wantMsg)
+			}
+		})
+	}
+}
+
+// A rate limited transcription is the common failure; the provider's own wait
+// hint has to reach the queue, or the retry lands too early and burns an attempt.
+func TestTranscribeReportsRetryAfterOnRateLimit(t *testing.T) {
+	client := newClient(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Retry-After", "120")
+		w.WriteHeader(http.StatusTooManyRequests)
+		io.WriteString(w, `{"error":"rate limited"}`)
+	}))
+
+	_, err := client.Transcribe(context.Background(), "memo.m4a", strings.NewReader("fake-audio"))
+
+	var statusErr *llm.StatusError
+	if !errors.As(err, &statusErr) {
+		t.Fatalf("Transcribe() error = %v, want a *llm.StatusError", err)
+	}
+	if got := statusErr.RetryAfter(); got != 120*time.Second {
+		t.Errorf("RetryAfter() = %v, want 2m0s", got)
+	}
+	if !strings.Contains(err.Error(), "unexpected status 429") {
+		t.Errorf("error = %q, want the unchanged status text", err)
+	}
+}
+
+func TestUpstreamErrorRetryAfter(t *testing.T) {
+	inTwoMinutes := time.Now().Add(2 * time.Minute).UTC().Format(http.TimeFormat)
+	aMinuteAgo := time.Now().Add(-time.Minute).UTC().Format(http.TimeFormat)
+	tests := []struct {
+		name       string
+		status     int
+		retryAfter string
+		wantMin    time.Duration
+		wantMax    time.Duration
+	}{
+		{name: "429 with seconds", status: http.StatusTooManyRequests, retryAfter: "120", wantMin: 120 * time.Second, wantMax: 120 * time.Second},
+		{name: "503 with seconds", status: http.StatusServiceUnavailable, retryAfter: "120", wantMin: 120 * time.Second, wantMax: 120 * time.Second},
+		// HTTP-date has one-second resolution, so allow for the truncation.
+		{name: "429 with an HTTP date", status: http.StatusTooManyRequests, retryAfter: inTwoMinutes, wantMin: 118 * time.Second, wantMax: 120 * time.Second},
+		{name: "503 with an HTTP date", status: http.StatusServiceUnavailable, retryAfter: inTwoMinutes, wantMin: 118 * time.Second, wantMax: 120 * time.Second},
+		{name: "500 ignores the header", status: http.StatusInternalServerError, retryAfter: "120"},
+		{name: "429 without the header", status: http.StatusTooManyRequests},
+		{name: "429 with a garbage header", status: http.StatusTooManyRequests, retryAfter: "soon"},
+		{name: "429 with a negative number", status: http.StatusTooManyRequests, retryAfter: "-5"},
+		{name: "429 with a past date", status: http.StatusTooManyRequests, retryAfter: aMinuteAgo},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			client := newClient(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				if tt.retryAfter != "" {
+					w.Header().Set("Retry-After", tt.retryAfter)
+				}
+				w.WriteHeader(tt.status)
+			}))
+
+			_, err := client.Analyze(context.Background(), "hello")
+
+			var statusErr *llm.StatusError
+			if !errors.As(err, &statusErr) {
+				t.Fatalf("Analyze() error = %v, want a *llm.StatusError", err)
+			}
+			if statusErr.StatusCode != tt.status {
+				t.Errorf("StatusCode = %d, want %d", statusErr.StatusCode, tt.status)
+			}
+			if got := statusErr.RetryAfter(); got < tt.wantMin || got > tt.wantMax {
+				t.Errorf("RetryAfter() = %v, want within [%v, %v]", got, tt.wantMin, tt.wantMax)
 			}
 		})
 	}
