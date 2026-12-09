@@ -104,3 +104,8 @@ backoff, dead lettering and a backlog cap; it deliberately has no auth, no
 per-client rate limiting, no database and no Docker, and retries do not honour
 upstream `Retry-After`. README's "Design notes / scope" is the current list.
 Prefer keeping it that way over adding infrastructure.
+
+<!-- architech-onboard:factory-pointer -->
+Factory config: `architech-shortcut-resolver '@factory' --section boards,repos,labels,issues,policy`
+Board: the issues of ash-singh/voice-to-note (status is a label on the issue).
+<!-- /architech-onboard:factory-pointer -->
